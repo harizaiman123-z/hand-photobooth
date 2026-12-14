@@ -226,7 +226,7 @@ const L_WRIST = 0, L_THUMB_TIP = 4, L_INDEX_TIP = 8, L_MIDDLE_MCP = 9;
 const TOTAL = 4;                 // shots per strip
 const MAX_RECTS = 4;             // rectangles per photo
 const COUNTDOWN_S = 3;           // self-timer after pressing Take photo (0 = shoot instantly)
-const HOLD_MS = 250;             // keep showing the live frame this long after hands vanish
+const HOLD_MS = 350;             // keep showing the live frame this long after hands vanish
 const RESET_MS = 700;            // after this long without hands, filters restart
 const MIN_SIDE_FRAC = 0.10;      // a rectangle must be at least this fraction of stage height on BOTH sides
 
@@ -234,10 +234,11 @@ const MIN_SIDE_FRAC = 0.10;      // a rectangle must be at least this fraction o
    measured in stage pixels, so it works at any distance from the camera.
    Fully touching is usually ~0.10-0.25, a relaxed pointing hand is usually 0.8+. */
 const PINCH = {
-  enter: 0.30,         // both hands below this  -> "pinched"
-  exit: 0.42,          // either hand above this -> released (hysteresis)
+  enter: 0.34,         // both hands below this  -> "pinched"
+  exit: 0.46,          // either hand above this -> released (hysteresis)
   arm: 0.60,           // either hand below this -> live rectangle LOCKS (so the closing pinch can't shrink it)
   holdMs: 120,         // pinch must be held this long to drop a rectangle
+  blipMs: 160,         // tolerate brief 1-hand tracking dropouts mid-pinch without cancelling/re-arming
   dropCooldownMs: 350, // minimum time between two dropped rectangles
   freezeMs: 1400,      // freeze-frame confirmation length
   lockGraceMs: 500,    // keep the locked rectangle if tracking blips during a pinch
@@ -262,14 +263,16 @@ let smooth = null;               // smoothed live rectangle: TL,TR,BR,BL
 let stable = null;               // last smoothed rectangle while no hand was closing (used for locking)
 let lastGood = -1e9, lastTwo = -1e9;
 let closing = false;             // a hand is starting to pinch -> live rectangle locked
-let pinched = false, pinchSince = null, needRelease = false, cooldownUntil = 0;
+let pinched = false, pinchSince = null, lastPinchSeen = -1e9, needRelease = false, cooldownUntil = 0;
 let state = "live";              // "live" | "freeze" | "result"
 let rects = [];                  // rectangles dropped for the CURRENT photo (cleared after each shot)
 let counting = false, countTimer = null;
 let shots = [];
-let hudOn = true;
+let hudOn = true, boostOn = true;
 let fps = 0, frames = 0, fpsT = performance.now();
 const wins = [];                 // pooled live windows
+const detCanvas = document.createElement("canvas");
+const detCtx = detCanvas.getContext("2d", { alpha: false });
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
@@ -877,12 +880,19 @@ function handleResult(rawHands, ts) {
   else if (ts - lastTwo > PINCH.lockGraceMs) closing = false;
   if (!closing && raw && smooth) stable = smooth.map((p) => ({ x: p.x, y: p.y }));
 
-  // 3) dual pinch -> drop a rectangle
+  // 3) dual pinch -> drop a rectangle (tolerates brief single-hand dropouts)
   if (two) {
     const maxR = Math.max(...ratios);
-    if (pinched) { if (maxR > PINCH.exit) pinched = false; }
-    else if (maxR < PINCH.enter) pinched = true;
-  } else pinched = false;
+    if (pinched) {
+      if (maxR > PINCH.exit) pinched = false;
+      else lastPinchSeen = ts;
+    } else if (maxR < PINCH.enter) {
+      pinched = true;
+      lastPinchSeen = ts;
+    }
+  } else if (pinched && ts - lastPinchSeen > PINCH.blipMs) {
+    pinched = false;
+  }
   if (pinched) { if (pinchSince === null) pinchSince = ts; }
   else { pinchSince = null; needRelease = false; }
 
@@ -971,6 +981,7 @@ function resetSession() {
   resultEl.classList.remove("on");
   freezeEl.style.display = "none";
   resetFilters(); stable = null; closing = false;
+  pinched = false; pinchSince = null; lastPinchSeen = -1e9;
   needRelease = true; cooldownUntil = performance.now() + 600;
   applyLook(0); updateTray(); updateActions();
   toast(`Starting over · ${LOOKS[0].name}`);
@@ -1180,7 +1191,8 @@ function drawHud(now, liveQ) {
   ctx.save();
   ctx.fillStyle = "rgba(255,255,255,.75)"; ctx.font = "11px ui-monospace, Menlo, Consolas, monospace";
   const pr = ratios.length ? "  |  pinch " + ratios.map((r) => r.toFixed(2)).join(" / ") : "";
-  ctx.fillText(`${fps} fps  |  ${lastHands.length} hand${lastHands.length === 1 ? "" : "s"}${pr}`, 12, stageH - 14);
+  const boostTag = CANVAS_FILTER_OK ? `  |  boost ${boostOn ? "on" : "off"} [B]` : "";
+  ctx.fillText(`${fps} fps  |  ${lastHands.length} hand${lastHands.length === 1 ? "" : "s"}${pr}${boostTag}`, 12, stageH - 14);
   ctx.restore();
 }
 
@@ -1209,6 +1221,22 @@ function draw(now) {
   });
   drawHud(now, liveQ);
 }
+function getDetectionSource() {
+  if (!boostOn || !CANVAS_FILTER_OK || !detCtx || !cam.videoWidth || !cam.videoHeight) return cam;
+  // Mild contrast/saturation boost on a downscaled detection buffer helps separate
+  // hands from skin-toned walls on low-contrast laptop webcams without altering the photo.
+  const scale = Math.min(1, 854 / cam.videoWidth);
+  const dw = Math.max(1, Math.round(cam.videoWidth * scale));
+  const dh = Math.max(1, Math.round(cam.videoHeight * scale));
+  if (detCanvas.width !== dw || detCanvas.height !== dh) {
+    detCanvas.width = dw;
+    detCanvas.height = dh;
+  }
+  detCtx.filter = "contrast(1.26) brightness(1.04) saturate(1.16)";
+  detCtx.drawImage(cam, 0, 0, dw, dh);
+  detCtx.filter = "none";
+  return detCanvas;
+}
 function frame() {
   requestAnimationFrame(frame);
   if (state === "result") return;                      // idle while the strip is on screen
@@ -1218,7 +1246,7 @@ function frame() {
     const ts = Math.max(lastTs + 1, now);
     lastTs = ts;
     let res = null;
-    try { res = landmarker.detectForVideo(cam, ts); } catch (e) { console.warn("detect failed", e); }
+    try { res = landmarker.detectForVideo(getDetectionSource(), ts); } catch (e) { console.warn("detect failed", e); }
     handleResult(res && res.landmarks ? res.landmarks : [], ts);
     frames++;
     if (now - fpsT >= 1000) { fps = Math.round((frames * 1000) / (now - fpsT)); frames = 0; fpsT = now; }
@@ -1267,10 +1295,10 @@ async function createLandmarker(mp, modelBuf) {
         baseOptions: { modelAssetBuffer: modelBuf, delegate },
         runningMode: "VIDEO",
         numHands: 2,
-        // A little more forgiving near the left/right edges of the camera frame.
-        minHandDetectionConfidence: 0.35,
-        minHandPresenceConfidence: 0.35,
-        minTrackingConfidence: 0.35,
+        // More forgiving for low-contrast laptop cams and skin-toned backgrounds.
+        minHandDetectionConfidence: 0.25,
+        minHandPresenceConfidence: 0.25,
+        minTrackingConfidence: 0.20,
       });
     } catch (e) { lastErr = e; }
   }
@@ -1385,6 +1413,7 @@ addEventListener("keydown", (e) => {
   else if (e.key === "Backspace") { e.preventDefault(); undoRect(); }
   else if (k === "r" && state !== "freeze") resetSession();
   else if (k === "h") { hudOn = !hudOn; toast("HUD " + (hudOn ? "on" : "off")); }
+  else if (k === "b" && CANVAS_FILTER_OK) { boostOn = !boostOn; toast("Detection boost " + (boostOn ? "on" : "off")); }
   else if (k === "f") { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); }
 });
 </script>
