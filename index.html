@@ -1,0 +1,1392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hand Photobooth</title>
+<style>
+  :root {
+    --accent: #f2f2f0;      /* changes per shot (set from JS) */
+
+    /* =====================================================================
+       STRIP THEME  -  the ONE place to restyle the 1x4 photo strip.
+       Both the on-screen preview (CSS below) and the PNG export (canvas,
+       see renderStripCanvas() in the script) read these variables.
+       All sizes are unitless "design pixels"; the export is multiplied by
+       --strip-export-scale.
+       ===================================================================== */
+    --strip-bg: #121214;                 /* strip background colour */
+    --strip-ink: #e9e5dc;                /* footer / date text colour */
+    --strip-width: 600;                  /* total strip width */
+    --strip-padding: 36;                 /* outer padding (top / left / right) */
+    --strip-gap: 24;                     /* gap between photos */
+    --strip-radius: 4;                   /* photo corner radius */
+    --strip-footer-h: 110;               /* footer height (date sits centred in it) */
+    --strip-photo-aspect: 1.7777778;     /* photo slot width / height (16:9 keeps the whole cover) */
+    --strip-font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --strip-date-size: 24;               /* date font size */
+    --strip-date-weight: 500;            /* date font weight */
+    --strip-date-tracking: 5;            /* date letter-spacing */
+    --strip-export-scale: 3;             /* PNG pixel density (600 wide -> 1800 px) */
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: #07080c; color: #fff; overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  button { font: inherit; }
+  button:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+
+  /* ---------- start screen ---------- */
+  #intro { position: fixed; inset: 0; display: grid; place-items: center; z-index: 10; background: #07080c; }
+  .card { width: min(92vw, 460px); padding: 28px; border-radius: 16px; background: #12141b; border: 1px solid #262a36; }
+  .card h1 { margin: 0 0 8px; font-size: 24px; letter-spacing: -.01em; }
+  .card p { margin: 10px 0; line-height: 1.5; color: #aab0c0; font-size: 14px; }
+  .looks { list-style: none; margin: 14px 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+  .looks li { display: flex; align-items: center; gap: 7px; padding: 5px 11px 5px 8px; border-radius: 999px; background: #1b1e28; font-size: 13px; color: #dfe3ee; }
+  .looks i { width: 10px; height: 10px; border-radius: 50%; display: block; }
+  .card button {
+    margin-top: 14px; width: 100%; padding: 12px 16px; font-size: 15px; font-weight: 600;
+    color: #101012; background: #f2efe8; border: 0; border-radius: 10px; cursor: pointer;
+  }
+  .card button:disabled { opacity: .5; cursor: default; }
+  #status { min-height: 20px; color: #ffd37a; font-size: 13px; white-space: pre-wrap; }
+
+  /* ---------- stage: sized by JS to the camera aspect ratio ---------- */
+  #stage {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    background: #000; overflow: hidden; display: none;
+  }
+  #cam {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; transform: scaleX(-1);
+  }
+  #hud { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; }
+
+  /* ---------- live rectangle windows (pooled; each gets a matrix3d transform from JS) ---------- */
+  .win {
+    position: absolute; left: 0; top: 0; z-index: 2; display: none;
+    transform-origin: 0 0; --u: 300px;           /* --u = min(rect w, rect h), drives all effect sizes */
+    pointer-events: none;
+  }
+  .win .wbody { position: absolute; inset: 0; overflow: hidden; background: #000; isolation: isolate; }
+  /* stage-sized and offset by JS, so the window shows exactly the camera pixels under the rectangle */
+  .winvid { position: absolute; max-width: none; object-fit: cover; transform: scaleX(-1); }
+  .fx { position: absolute; inset: 0; }              /* no z-index / opacity: layers blend with the video */
+  .fxl { position: absolute; inset: 0; }
+  .grainshift { animation: grainshift .6s steps(1) infinite; }
+  @keyframes grainshift {
+    0% { background-position: 0 0; } 25% { background-position: -37px 21px; }
+    50% { background-position: 19px -43px; } 75% { background-position: -23px -11px; } 100% { background-position: 0 0; }
+  }
+  @media (prefers-reduced-motion: reduce) { .grainshift { animation: none; } }
+
+  #freeze { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 2; display: none; object-fit: contain; background: #000; }
+  #flash { position: absolute; inset: 0; z-index: 5; background: #fff; opacity: 0; pointer-events: none; }
+  #countdown {
+    position: absolute; inset: 0; z-index: 5; display: none; place-items: center; pointer-events: none;
+    font: 700 min(30vh, 220px)/1 system-ui, sans-serif; color: #fff; text-shadow: 0 4px 30px rgba(0,0,0,.65);
+  }
+
+  /* ---------- little UI bits ---------- */
+  #shotchip {
+    position: absolute; left: 12px; top: 12px; z-index: 4; display: flex; align-items: center; gap: 9px;
+    padding: 7px 13px 7px 11px; border-radius: 999px; background: rgba(8,8,10,.58); backdrop-filter: blur(6px);
+    font-size: 13px; color: #f1f2f6;
+  }
+  #shotchip i { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: block; }
+  #shotchip b { font-weight: 650; }
+  #shotchip span { color: #b9bdca; }
+  #tray {
+    position: absolute; right: 12px; top: 50%; transform: translateY(-50%); z-index: 4;
+    display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: 8px;
+    background: rgba(8,8,10,.55); backdrop-filter: blur(6px);
+  }
+  .slot { position: relative; width: 84px; aspect-ratio: 16 / 9; border-radius: 3px; overflow: hidden; background: rgba(255,255,255,.06); outline: 1px solid rgba(255,255,255,.14); }
+  .slot.cur { outline: 2px solid var(--accent); }
+  .slot canvas { width: 100%; height: 100%; display: block; }
+  .slot span { position: absolute; inset: 0; display: grid; place-items: center; font: 600 13px ui-monospace, Menlo, Consolas, monospace; color: rgba(255,255,255,.55); }
+  .slot.done span { display: none; }
+  #actions { position: absolute; left: 50%; bottom: 52px; transform: translateX(-50%); z-index: 4; display: flex; gap: 10px; }
+  .act {
+    padding: 11px 20px; font-size: 15px; font-weight: 600; border-radius: 999px; cursor: pointer;
+    color: #f1f2f6; background: rgba(8,8,10,.62); border: 1px solid rgba(255,255,255,.25); backdrop-filter: blur(6px);
+  }
+  .act.primary { background: var(--accent); color: #101012; border-color: transparent; }
+  .act:disabled { opacity: .45; cursor: default; }
+  #help {
+    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 4; max-width: 94%;
+    padding: 6px 14px; border-radius: 14px; background: rgba(0,0,0,.55); backdrop-filter: blur(6px);
+    font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; color: #e8ecf5; text-align: center;
+  }
+  #toast {
+    position: absolute; left: 50%; top: 14px; transform: translateX(-50%); z-index: 6; opacity: 0; transition: opacity .25s;
+    padding: 6px 12px; border-radius: 8px; background: rgba(0,0,0,.7); max-width: 90%; text-align: center;
+    font: 12px ui-monospace, Menlo, Consolas, monospace; pointer-events: none;
+  }
+  @media (max-width: 640px) { #tray { display: none; } }
+
+  /* ---------- result screen ---------- */
+  #result {
+    position: fixed; inset: 0; z-index: 20; background: #0a0a0c;
+    display: flex; align-items: center; justify-content: center; gap: 56px; padding: 24px;
+    opacity: 0; visibility: hidden; transition: opacity .5s ease, visibility 0s linear .5s;
+  }
+  #result.on { opacity: 1; visibility: visible; transition: opacity .5s ease; }
+  .strip-fit { position: relative; flex: none; transform: translateY(28px); transition: transform .7s cubic-bezier(.2,.7,.2,1); }
+  #result.on .strip-fit { transform: none; }
+  .res-side { width: min(260px, 36vw); display: flex; flex-direction: column; gap: 12px; }
+  .res-side h2 { margin: 0; font-size: 22px; letter-spacing: -.01em; }
+  .res-side p { margin: 0 0 6px; color: #9aa0b0; font-size: 14px; line-height: 1.5; }
+  .btn { padding: 13px 16px; font-size: 15px; font-weight: 600; border-radius: 10px; cursor: pointer; border: 1px solid transparent; }
+  .btn.primary { background: #f2efe8; color: #101012; }
+  .btn.ghost { background: transparent; color: #e8ecf5; border-color: #3a3d48; }
+  #resMsg { min-height: 18px; font-size: 13px; color: #8fd19e; }
+  @media (max-width: 760px) { #result { flex-direction: column; gap: 14px; } .res-side { width: min(420px, 90vw); } .res-side p { display: none; } }
+
+  /* ---- the strip itself (preview). Values come from the STRIP THEME block at the top. ---- */
+  .strip {
+    position: absolute; left: 0; top: 0; transform-origin: 0 0;
+    width: calc(var(--strip-width) * 1px);
+    padding: calc(var(--strip-padding) * 1px) calc(var(--strip-padding) * 1px) 0;
+    background: var(--strip-bg);
+  }
+  .strip .photos { display: flex; flex-direction: column; gap: calc(var(--strip-gap) * 1px); }
+  .strip .photo { aspect-ratio: var(--strip-photo-aspect); border-radius: calc(var(--strip-radius) * 1px); overflow: hidden; background: #000; }
+  .strip .photo canvas { display: block; width: 100%; height: 100%; }
+  .strip .footer {
+    height: calc(var(--strip-footer-h) * 1px); display: grid; place-items: center;
+    color: var(--strip-ink); font-family: var(--strip-font-family);
+    font-size: calc(var(--strip-date-size) * 1px); font-weight: var(--strip-date-weight);
+    letter-spacing: calc(var(--strip-date-tracking) * 1px);
+  }
+</style>
+</head>
+
+<body>
+  <div id="intro">
+    <div class="card">
+      <h1>Hand photobooth</h1>
+      <p>Frame a shot with your fingers, then pinch to add it. Make up to four frames and take your photo.</p>
+      <ul class="looks" id="looksList"></ul>
+      <p>Your camera feed stays in your browser.</p>
+      <button id="start">Start camera</button>
+      <p id="status"></p>
+    </div>
+  </div>
+
+  <div id="stage">
+    <video id="cam" playsinline muted autoplay></video>
+    <canvas id="freeze"></canvas>
+    <canvas id="hud"></canvas>
+    <div id="flash"></div>
+    <div id="countdown"></div>
+    <div id="shotchip"><i></i><b id="chipShot">Shot 1 of 4</b><span id="chipLook"></span></div>
+    <div id="tray"></div>
+    <div id="actions">
+      <button class="act primary" id="shootBtn" disabled>Take photo</button>
+      <button class="act" id="undoBtn" disabled>Undo last</button>
+    </div>
+    <div id="toast"></div>
+    <div id="help">Point to frame &nbsp;·&nbsp; Pinch to add &nbsp;·&nbsp; Take photo when you're ready</div>
+  </div>
+
+  <div id="result" aria-live="polite">
+    <div class="strip-fit" id="stripFit"><div class="strip" id="strip"></div></div>
+    <aside class="res-side">
+      <h2>Your photo strip</h2>
+      <p>Four shots. Four album-inspired looks.</p>
+      <button class="btn primary" id="dl">Download strip</button>
+      <button class="btn ghost" id="retake">Start over</button>
+      <div id="resMsg"></div>
+    </aside>
+  </div>
+
+<script type="module">
+/* ============================ CONFIG ============================ */
+const MP_VERSION = "0.10.14";
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
+
+const MODEL_URLS = [
+  "./hand_landmarker.task",
+  "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+];
+
+// Optional IGOR subject cutout model. Put selfie_segmenter.tflite beside index.html;
+// the official Google-hosted model is also tried automatically as a fallback.
+const SELFIE_MODEL_URLS = [
+  "./selfie_segmenter.tflite",
+  "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite",
+];
+
+// MediaPipe landmark IDs used here: 0 wrist, 4 thumb tip, 8 index tip, 9 middle-finger knuckle (hand-scale reference)
+const L_WRIST = 0, L_THUMB_TIP = 4, L_INDEX_TIP = 8, L_MIDDLE_MCP = 9;
+
+const TOTAL = 4;                 // shots per strip
+const MAX_RECTS = 4;             // rectangles per photo
+const COUNTDOWN_S = 3;           // self-timer after pressing Take photo (0 = shoot instantly)
+const HOLD_MS = 250;             // keep showing the live frame this long after hands vanish
+const RESET_MS = 700;            // after this long without hands, filters restart
+const MIN_SIDE_FRAC = 0.10;      // a rectangle must be at least this fraction of stage height on BOTH sides
+
+/* Pinch tuning. Ratio = (thumb tip <-> index tip distance) / (wrist <-> middle knuckle distance),
+   measured in stage pixels, so it works at any distance from the camera.
+   Fully touching is usually ~0.10-0.25, a relaxed pointing hand is usually 0.8+. */
+const PINCH = {
+  enter: 0.30,         // both hands below this  -> "pinched"
+  exit: 0.42,          // either hand above this -> released (hysteresis)
+  arm: 0.60,           // either hand below this -> live rectangle LOCKS (so the closing pinch can't shrink it)
+  holdMs: 120,         // pinch must be held this long to drop a rectangle
+  dropCooldownMs: 350, // minimum time between two dropped rectangles
+  freezeMs: 1400,      // freeze-frame confirmation length
+  lockGraceMs: 500,    // keep the locked rectangle if tracking blips during a pinch
+};
+
+/* ============================ ELEMENTS ============================ */
+const $ = (id) => document.getElementById(id);
+const intro = $("intro"), startBtn = $("start"), statusEl = $("status");
+const stage = $("stage"), cam = $("cam");
+const hud = $("hud"), ctx = hud.getContext("2d"), toastEl = $("toast");
+const freezeEl = $("freeze"), flashEl = $("flash"), tray = $("tray"), countEl = $("countdown");
+const chipShot = $("chipShot"), chipLook = $("chipLook");
+const shootBtn = $("shootBtn"), undoBtn = $("undoBtn");
+const resultEl = $("result"), stripEl = $("strip"), stripFit = $("stripFit"), resMsg = $("resMsg");
+
+/* ============================ STATE ============================ */
+let landmarker = null, selfieSegmenter = null, stream = null;
+let stageW = 1280, stageH = 720, dpr = 1;
+let lastVideoTime = -1, lastTs = 0;
+let lastHands = [], ratios = [];
+let smooth = null;               // smoothed live rectangle: TL,TR,BR,BL
+let stable = null;               // last smoothed rectangle while no hand was closing (used for locking)
+let lastGood = -1e9, lastTwo = -1e9;
+let closing = false;             // a hand is starting to pinch -> live rectangle locked
+let pinched = false, pinchSince = null, needRelease = false, cooldownUntil = 0;
+let state = "live";              // "live" | "freeze" | "result"
+let rects = [];                  // rectangles dropped for the CURRENT photo (cleared after each shot)
+let counting = false, countTimer = null;
+let shots = [];
+let hudOn = true;
+let fps = 0, frames = 0, fpsT = performance.now();
+const wins = [];                 // pooled live windows
+
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+/* ============================ ONE-EURO FILTER ============================ */
+class OneEuro {
+  constructor(minCutoff = 1.2, beta = 0.015, dCutoff = 1.0) {
+    this.minCutoff = minCutoff; this.beta = beta; this.dCutoff = dCutoff;
+    this.x = null; this.dx = 0; this.t = 0;
+  }
+  alpha(cutoff, dt) { const tau = 1 / (2 * Math.PI * cutoff); return 1 / (1 + tau / dt); }
+  filter(v, t) {
+    if (this.x === null) { this.x = v; this.dx = 0; this.t = t; return v; }
+    const dt = Math.max(1e-3, t - this.t); this.t = t;
+    const rawDx = (v - this.x) / dt;
+    this.dx += this.alpha(this.dCutoff, dt) * (rawDx - this.dx);
+    const cutoff = this.minCutoff + this.beta * Math.abs(this.dx);
+    this.x += this.alpha(cutoff, dt) * (v - this.x);
+    return this.x;
+  }
+}
+let filters = makeFilters();
+function makeFilters() { return Array.from({ length: 4 }, () => [new OneEuro(), new OneEuro()]); }
+function resetFilters() { filters = makeFilters(); smooth = null; }
+
+/* ============================ HOMOGRAPHY -> CSS matrix3d ============================ */
+function solve8(A, b) {
+  const n = 8, M = A.map((r, i) => [...r, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-10) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const f = M[r][c] / M[c][c];
+      for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
+    }
+  }
+  return M.map((row, i) => row[n] / row[i]);
+}
+function quadToMatrix3d(w, h, q) {
+  const src = [[0, 0], [w, 0], [w, h], [0, h]];
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = src[i], u = q[i].x, v = q[i].y;
+    A.push([x, y, 1, 0, 0, 0, -x * u, -y * u]); b.push(u);
+    A.push([0, 0, 0, x, y, 1, -x * v, -y * v]); b.push(v);
+  }
+  const H = solve8(A, b);
+  if (!H) return null;
+  return `matrix3d(${H[0]},${H[3]},0,${H[6]},${H[1]},${H[4]},0,${H[7]},0,0,1,0,${H[2]},${H[5]},0,1)`;
+}
+
+/* ============================ LOOKS ============================
+   Two parts per shot, both modelled on the real album cover:
+   1) the GRADE inside each rectangle (filter + layers, below, live AND baked into the photo)
+   2) the COVER GRAPHICS printed over the whole picture (COVER, further down; captured photo only)
+   Layer sizes are fractions of u = min(rect w, rect h).
+   Layer types: fill | linear | radial | tile                                                    */
+const HELV   = '"Helvetica Neue", Helvetica, Arial, sans-serif';
+const NARROW = '"Arial Narrow", "Helvetica Neue", Arial, sans-serif';
+
+/*
+  The original Blond cover title is bespoke lettering based on a customized
+  Neue Haas Grotesk, not a stock Helvetica face. Instead of faking it with a
+  system font, use a dedicated monochrome wordmark asset for the single word.
+  Asset: “Blond logo.png” by LIMO 5, Wikimedia Commons, CC BY-SA 4.0.
+  Source: https://commons.wikimedia.org/wiki/File:Blond_logo.png
+  License: https://creativecommons.org/licenses/by-sa/4.0/
+*/
+const BLOND_WORDMARK_URL = "https://upload.wikimedia.org/wikipedia/commons/b/b9/Blond_logo.png";
+let blondWordmarkPromise = null;
+function loadBlondWordmark() {
+  if (blondWordmarkPromise) return blondWordmarkPromise;
+  blondWordmarkPromise = new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous"; // keep the exported canvas origin-clean
+    const timer = setTimeout(() => resolve(null), 5000);
+    img.onload = () => {
+      clearTimeout(timer);
+      try {
+        // Convert the source to a clean black alpha-mask so it sits naturally
+        // on the cover's paper colour even if the source preview has a pale matte.
+        const src = document.createElement("canvas");
+        src.width = img.naturalWidth || img.width;
+        src.height = img.naturalHeight || img.height;
+        const sg = src.getContext("2d", { willReadFrequently: true });
+        sg.drawImage(img, 0, 0);
+        const pixels = sg.getImageData(0, 0, src.width, src.height);
+        const d = pixels.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const luminance = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+          const darkness = clamp((255 - luminance) / 220, 0, 1);
+          d[i] = 11; d[i + 1] = 11; d[i + 2] = 11;
+          d[i + 3] = Math.round(d[i + 3] * Math.pow(darkness, 1.6));
+        }
+        sg.putImageData(pixels, 0, 0);
+        resolve(src);
+      } catch (err) {
+        console.warn("Blond wordmark image could not be prepared; using a typographic fallback.", err);
+        resolve(null);
+      }
+    };
+    img.onerror = () => { clearTimeout(timer); resolve(null); };
+    img.src = BLOND_WORDMARK_URL;
+  });
+  return blondWordmarkPromise;
+}
+
+/*
+  Use the authentic Parental Advisory label artwork instead of re-typesetting
+  the words. This is the Wikimedia Commons SVG credited to RIAA/BPI. The
+  fallback URL is a high-resolution PNG rendering of the same SVG. The image
+  is loaded with CORS enabled so it can safely be drawn into the export canvas.
+*/
+const PARENTAL_ADVISORY_URLS = [
+  "https://upload.wikimedia.org/wikipedia/commons/3/33/Parental_Advisory_label.svg",
+  "https://upload.wikimedia.org/wikipedia/commons/thumb/3/33/Parental_Advisory_label.svg/960px-Parental_Advisory_label.svg.png",
+];
+let parentalAdvisoryPromise = null;
+function loadParentalAdvisory() {
+  if (parentalAdvisoryPromise) return parentalAdvisoryPromise;
+  parentalAdvisoryPromise = (async () => {
+    for (const url of PARENTAL_ADVISORY_URLS) {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("badge image load timed out")), 6500);
+          img.onload = () => { clearTimeout(timer); resolve(); };
+          img.onerror = () => { clearTimeout(timer); reject(new Error("badge image failed to load")); };
+          img.src = url;
+        });
+        return img;
+      } catch (err) {
+        console.warn("Parental Advisory artwork source unavailable:", url, err);
+      }
+    }
+    return null;
+  })();
+  return parentalAdvisoryPromise;
+}
+
+const LOOKS = [
+  { // blond: muted warm film, desaturated, soft matte, fine grain
+    id: "blond", name: "blond", accent: "#f2f2f0",
+    filter: "contrast(1.06) saturate(0.72) brightness(1.03) sepia(0.2)",
+    layers: [
+      { t: "fill", color: "rgb(40,38,34)", blend: "lighten" },
+      { t: "fill", color: "rgb(255,225,190)", blend: "soft-light", alpha: 0.25 },
+      { t: "tile", tile: "grain", size: 0.42, blend: "overlay", alpha: 0.35, shift: true },
+    ],
+  },
+  { // IGOR: black-and-white person on pink; pink multiply is the live/fallback preview
+    id: "igor", name: "IGOR", accent: "#F49AC1",
+    filter: "grayscale(1) contrast(1.85) brightness(0.96)",
+    layers: [
+      { t: "fill", color: "rgb(244,154,193)", blend: "multiply", alpha: 1 },
+    ],
+  },
+  { // After Hours: red monochrome, deep red shadows, heavy grain
+    id: "afterhours", name: "After Hours", accent: "#ff2e4f",
+    filter: "grayscale(1) contrast(1.4) brightness(0.92)",
+    layers: [
+      { t: "fill", color: "rgb(235,30,24)", blend: "multiply" },
+      { t: "fill", color: "rgb(58,0,2)", blend: "lighten" },
+      { t: "tile", tile: "grain", size: 0.3, blend: "overlay", alpha: 0.6, shift: true },
+    ],
+  },
+  { // brat: black on lime, nothing else
+    id: "brat", name: "brat", accent: "#8ACE00",
+    filter: "grayscale(1) contrast(1.5) brightness(1.1)",
+    layers: [
+      { t: "fill", color: "rgb(138,206,0)", blend: "multiply" },
+      { t: "tile", tile: "grain", size: 0.3, blend: "overlay", alpha: 0.3, shift: true },
+    ],
+  },
+];
+
+/* ---- shared grain tile (same bitmap used by CSS backgrounds and canvas patterns) ---- */
+function makeTile(size, paint) {
+  const c = document.createElement("canvas"); c.width = c.height = size;
+  paint(c.getContext("2d"), size);
+  return { canvas: c, url: c.toDataURL("image/png") };
+}
+const TILES = {
+  grain: makeTile(256, (g, s) => {
+    const img = g.createImageData(s, s), d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const n = 128 + (Math.random() + Math.random() + Math.random() - 1.5) * 90;
+      d[i] = d[i + 1] = d[i + 2] = n; d[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+  }),
+};
+
+const CANVAS_FILTER_OK = (() => {
+  try {
+    const c = document.createElement("canvas"); c.width = c.height = 1;
+    const g = c.getContext("2d"); g.filter = "grayscale(1)";
+    if (g.filter !== "grayscale(1)") return false;
+    g.fillStyle = "#f00"; g.fillRect(0, 0, 1, 1);
+    const d = g.getImageData(0, 0, 1, 1).data;
+    return d[0] === d[1];
+  } catch { return false; }
+})();
+const pad2 = (n) => String(n).padStart(2, "0");
+
+/* ---- LIVE: pooled windows, one per rectangle ---- */
+const cssU = (f) => `calc(var(--u) * ${f})`;
+const stopsCss = (stops) => stops.map(([o, c]) => `${c} ${o * 100}%`).join(", ");
+
+function makeWindow() {
+  const el = document.createElement("div"); el.className = "win";
+  const body = document.createElement("div"); body.className = "wbody";
+  const vid = document.createElement("video");
+  vid.className = "winvid"; vid.muted = true; vid.playsInline = true; vid.autoplay = true;
+  const fx = document.createElement("div"); fx.className = "fx";
+  body.append(vid, fx); el.appendChild(body);
+  stage.insertBefore(el, freezeEl);
+  return { el, vid, fx };
+}
+function buildFx(w, look) {
+  w.fx.textContent = "";
+  for (const L of look.layers) {
+    const el = document.createElement("div"); el.className = "fxl";
+    if (L.blend && L.blend !== "normal") el.style.mixBlendMode = L.blend;
+    if (L.alpha != null) el.style.opacity = L.alpha;
+    if (L.t === "fill") el.style.background = L.color;
+    else if (L.t === "linear") el.style.background = `linear-gradient(${L.deg}deg, ${stopsCss(L.stops)})`;
+    else if (L.t === "radial") el.style.background = `radial-gradient(circle farthest-corner at 50% 50%, ${stopsCss(L.stops)})`;
+    else if (L.t === "tile") {
+      el.style.backgroundImage = `url(${TILES[L.tile].url})`;
+      el.style.backgroundSize = `${cssU(L.size)} ${cssU(L.size)}`;
+      if (L.shift) el.classList.add("grainshift");
+    }
+    w.fx.appendChild(el);
+  }
+}
+function applyLook(idx) {
+  idx = clamp(idx, 0, TOTAL - 1);
+  const look = LOOKS[idx];
+  wins.forEach((w) => { w.vid.style.filter = look.filter; buildFx(w, look); });
+  stage.style.setProperty("--accent", look.accent);
+  chipShot.textContent = `Shot ${idx + 1} of ${TOTAL}`;
+  updateChip();
+}
+function updateChip() {
+  const look = LOOKS[clamp(shots.length, 0, TOTAL - 1)];
+  chipLook.textContent = `${look.name}  |  ${rects.length}/${MAX_RECTS} rectangles`;
+}
+
+/* ---- CAPTURE: draw the same grade onto a canvas ---- */
+function linearGrad(c, W, H, deg, stops) {
+  const a = (deg * Math.PI) / 180, dx = Math.sin(a), dy = -Math.cos(a);
+  const len = Math.abs(W * dx) + Math.abs(H * dy);   // same gradient-line length CSS uses
+  const g = c.createLinearGradient(W / 2 - (dx * len) / 2, H / 2 - (dy * len) / 2, W / 2 + (dx * len) / 2, H / 2 + (dy * len) / 2);
+  stops.forEach(([o, col]) => g.addColorStop(o, col));
+  return g;
+}
+function renderLookLayers(c, look, W, H, u) {
+  for (const L of look.layers) {
+    c.save();
+    c.globalCompositeOperation = L.blend && L.blend !== "normal" ? L.blend : "source-over";
+    c.globalAlpha = L.alpha != null ? L.alpha : 1;
+    if (L.t === "fill") { c.fillStyle = L.color; c.fillRect(0, 0, W, H); }
+    else if (L.t === "linear") { c.fillStyle = linearGrad(c, W, H, L.deg, L.stops); c.fillRect(0, 0, W, H); }
+    else if (L.t === "radial") {
+      const g = c.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.hypot(W, H) / 2);   // = CSS "circle farthest-corner"
+      L.stops.forEach(([o, col]) => g.addColorStop(o, col));
+      c.fillStyle = g; c.fillRect(0, 0, W, H);
+    } else if (L.t === "tile") {
+      const tile = TILES[L.tile].canvas, pat = c.createPattern(tile, "repeat");
+      if (pat && pat.setTransform) pat.setTransform(new DOMMatrix().scale((L.size * u) / tile.width));
+      c.fillStyle = pat; c.fillRect(0, 0, W, H);
+    }
+    c.restore();
+  }
+}
+
+/* ============================ COVER GRAPHICS (printed over the whole picture) ============================
+   Built from the four real covers. All sizes scale with u = W / 1000.                                   */
+function drawBarcode(c, x, y, w, h) {                  // small deterministic barcode
+  c.fillStyle = "#ffffff"; c.fillRect(x, y, w, h);
+  let seed = 11; const rnd = () => (seed = (seed * 9301 + 49297) % 233280) / 233280;
+  const pad = w * 0.08, unit = (w - 2 * pad) / 70;
+  let px = x + pad, bar = true;
+  c.fillStyle = "#111111";
+  while (px < x + w - pad - unit) {
+    const run = (1 + Math.floor(rnd() * 3)) * unit;
+    if (bar) c.fillRect(px, y + h * 0.1, Math.min(run, x + w - pad - px), h * 0.62);
+    px += run; bar = !bar;
+  }
+  c.fillRect(x + pad, y + h * 0.78, w - 2 * pad, h * 0.06);
+}
+const COVER = {
+  blond(c, g) {                                          // light grey paper, bespoke lowercase wordmark, barcode
+    const { W, H, blondWordmark } = g, paper = "#e8e8e6", T = 0.15 * H, S = 0.06 * W, Bt = 0.11 * H;
+    c.fillStyle = paper;
+    c.fillRect(0, 0, W, T); c.fillRect(0, H - Bt, W, Bt); c.fillRect(0, 0, S, H); c.fillRect(W - S, 0, S, H);
+
+    if (blondWordmark) {
+      // Match the original wordmark's proportions; keep its full silhouette in the top mat.
+      const markH = Math.min(T * 0.76, H * 0.115);
+      const markW = markH * (blondWordmark.width / blondWordmark.height);
+      c.imageSmoothingEnabled = true;
+      c.imageSmoothingQuality = "high";
+      c.drawImage(blondWordmark, (W - markW) / 2, (T - markH) / 2, markW, markH);
+    } else {
+      // Offline fallback only; normal online capture uses the wordmark graphic above.
+      c.fillStyle = "#0b0b0b"; c.textAlign = "center"; c.textBaseline = "alphabetic";
+      c.font = `italic 900 ${T * 0.82}px Arial, Helvetica, sans-serif`;
+      c.fillText("blond", W / 2, T * 0.79);
+    }
+
+    const bw = 0.08 * W, bh = Bt * 0.66;
+    drawBarcode(c, W / 2 - bw / 2, H - Bt + (Bt - bh) / 2, bw, bh);
+  },
+  igor(c, g) {                                           // flat pink, tiny credit line
+    const { W, H, u } = g, pink = "#F49AC1", S = 0.04 * W, T = 0.05 * H, Bt = 0.12 * H;
+    c.fillStyle = pink;
+    c.fillRect(0, 0, W, T); c.fillRect(0, H - Bt, W, Bt); c.fillRect(0, 0, S, H); c.fillRect(W - S, 0, S, H);
+    c.fillStyle = "#111111"; c.textAlign = "center"; c.textBaseline = "alphabetic";
+    c.font = `600 ${12.5 * u}px ${HELV}`;
+    if ("letterSpacing" in c) c.letterSpacing = `${1.1 * u}px`;
+    c.fillText("ALL SONGS WRITTEN, PRODUCED AND ARRANGED BY", W / 2, H - Bt * 0.5 - 2 * u);
+    c.fillText("TYLER OKONMA", W / 2, H - Bt * 0.5 + 16 * u);
+  },
+  afterhours(c, g) {                                     // dark/red split + authentic Parental Advisory artwork
+    const { W, H, u, parentalAdvisory } = g;
+    c.fillStyle = "rgba(10,0,0,0.42)"; c.fillRect(0, 0, W / 2, H);
+    c.fillStyle = "rgba(0,0,0,0.75)"; c.fillRect(W / 2 - 1.5 * u, 0, 3 * u, H);
+
+    // Use the actual RIAA/BPI label artwork, whose source aspect is 523:327.
+    // Do not recreate its typography with system fonts. If the asset is unavailable,
+    // omit the badge rather than drawing another inaccurate imitation.
+    if (parentalAdvisory && parentalAdvisory.complete && parentalAdvisory.naturalWidth) {
+      const badgeW = 0.145 * W;
+      const badgeH = badgeW * (327 / 523);
+      const margin = 0.028 * W;
+      c.save();
+      c.imageSmoothingEnabled = true;
+      c.imageSmoothingQuality = "high";
+      c.drawImage(parentalAdvisory, W - margin - badgeW, H - margin - badgeH, badgeW, badgeH);
+      c.restore();
+    }
+  },
+  brat(c, g) {                                           // lime border + banner, blurry black "brat"
+    const { W, H } = g, lime = "#8ACE00", e = 0.03 * W, banner = 0.27 * H;
+    c.fillStyle = lime;
+    c.fillRect(0, 0, W, e); c.fillRect(0, 0, e, H); c.fillRect(W - e, 0, e, H); c.fillRect(0, H - banner, W, banner);
+    c.save();
+    c.fillStyle = "#111111"; c.textAlign = "center"; c.textBaseline = "alphabetic";
+    c.font = `400 ${banner * 0.8}px ${NARROW}`;
+    if (CANVAS_FILTER_OK) c.filter = `blur(${0.004 * W}px)`;
+    c.fillText("brat", W / 2, H - banner * 0.2);
+    c.restore();
+  },
+};
+function overlayShot(c, look, W, H, assets = {}) {
+  c.save();
+  COVER[look.id](c, { W, H, u: W / 1000, ...assets });
+  c.restore();
+}
+
+/* -------------------- OPTIONAL IGOR PERSON MASK -------------------- */
+function segmentPersonMask(image) {
+  if (!selfieSegmenter) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      resolve(value);
+    };
+    const timeout = setTimeout(() => finish(null), 6500);
+    try {
+      selfieSegmenter.segment(image, (result) => {
+        try {
+          // The model has background (0) and person (1) classes. Confidence
+          // masks provide a softer edge; categoryMask is the compatibility fallback.
+          const masks = result && result.confidenceMasks;
+          const confidence = masks && masks.length ? masks[Math.min(1, masks.length - 1)] : null;
+          if (confidence && typeof confidence.getAsFloat32Array === "function") {
+            finish({
+              width: confidence.width,
+              height: confidence.height,
+              values: confidence.getAsFloat32Array(),
+              kind: "confidence",
+            });
+            return;
+          }
+          const category = result && result.categoryMask;
+          if (category && typeof category.getAsUint8Array === "function") {
+            finish({
+              width: category.width,
+              height: category.height,
+              values: category.getAsUint8Array(),
+              kind: "category",
+            });
+            return;
+          }
+          finish(null);
+        } catch (e) {
+          console.warn("IGOR mask conversion failed; using duotone fallback.", e);
+          finish(null);
+        }
+      });
+    } catch (e) {
+      console.warn("IGOR segmentation failed; using duotone fallback.", e);
+      finish(null);
+    }
+  });
+}
+
+function makePersonLayer(sourceCanvas, mask) {
+  if (!mask || !mask.width || !mask.height || !mask.values) return null;
+  const W = sourceCanvas.width, H = sourceCanvas.height;
+  const maskCanvas = document.createElement("canvas");
+  maskCanvas.width = mask.width; maskCanvas.height = mask.height;
+  const mg = maskCanvas.getContext("2d");
+  const pixels = mg.createImageData(mask.width, mask.height);
+  const count = Math.min(mask.values.length, mask.width * mask.height);
+  for (let i = 0; i < count; i++) {
+    const v = mask.values[i];
+    // A short confidence ramp softens hair/clothing edges without making the
+    // silhouette translucent. Category masks remain crisp when confidence is absent.
+    const a = mask.kind === "confidence"
+      ? Math.round(clamp((v - 0.28) / 0.42, 0, 1) * 255)
+      : (v === 1 ? 255 : 0);
+    const j = i * 4;
+    pixels.data[j] = 255; pixels.data[j + 1] = 255; pixels.data[j + 2] = 255; pixels.data[j + 3] = a;
+  }
+  mg.putImageData(pixels, 0, 0);
+
+  const person = document.createElement("canvas");
+  person.width = W; person.height = H;
+  const pg = person.getContext("2d");
+  pg.filter = "grayscale(1) contrast(1.9) brightness(0.96)";
+  pg.drawImage(sourceCanvas, 0, 0);
+  pg.filter = "none";
+  pg.globalCompositeOperation = "destination-in";
+  pg.imageSmoothingEnabled = true;
+  pg.drawImage(maskCanvas, 0, 0, W, H);
+  pg.globalCompositeOperation = "source-over";
+  return person;
+}
+
+/* Draw the whole mirrored camera view. Each rectangle receives its look;
+   the area outside remains the plain camera image. Album graphics are added last. */
+async function renderShot(quads, look) {
+  // Load the bespoke Blond lettering before composing, so it is baked into
+  // the captured canvas and the downloaded strip—not just shown in the UI.
+  const blondWordmark = look.id === "blond" ? await loadBlondWordmark() : null;
+  const parentalAdvisory = look.id === "afterhours" ? await loadParentalAdvisory() : null;
+  const k = Math.max(cam.videoWidth / stageW, 1);
+  const W = Math.round(stageW * k), H = Math.round(stageH * k);
+  const kx = W / stageW, ky = H / stageH;
+  const cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+  const c = cv.getContext("2d");
+
+  const drawVideo = (filter) => {
+    c.save();
+    c.setTransform(kx, 0, 0, ky, 0, 0);
+    c.translate(stageW, 0); c.scale(-1, 1);
+    if (CANVAS_FILTER_OK) c.filter = filter;
+    c.drawImage(cam, 0, 0, stageW, stageH);
+    c.restore();
+  };
+  drawVideo("none");
+
+  // Only IGOR requires subject segmentation. If the small model is missing,
+  // the normal pink/black duotone layer below remains fully functional.
+  let igorPerson = null;
+  if (look.id === "igor" && selfieSegmenter) {
+    try {
+      const mask = await segmentPersonMask(cv);
+      if (mask) igorPerson = makePersonLayer(cv, mask);
+    } catch (e) {
+      console.warn("IGOR segmentation unavailable; using duotone fallback.", e);
+    }
+  }
+
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const q of quads) {
+    const rx = q[0].x, ry = q[0].y, rw = q[1].x - rx, rh = q[3].y - ry;
+    const X = rx * kx, Y = ry * ky, RW = rw * kx, RH = rh * ky, u = Math.min(RW, RH);
+    c.save();
+    c.beginPath(); c.rect(X, Y, RW, RH); c.clip();
+    if (look.id === "igor" && igorPerson) {
+      c.fillStyle = "#F49AC1";
+      c.fillRect(X, Y, RW, RH);
+      c.drawImage(igorPerson, 0, 0);
+    } else {
+      drawVideo(look.filter);
+      c.translate(X, Y);
+      renderLookLayers(c, look, RW, RH, u);
+    }
+    c.restore();
+
+    c.save();
+    c.strokeStyle = "rgba(255,255,255,.9)"; c.lineWidth = Math.max(2, u * 0.006);
+    c.strokeRect(X, Y, RW, RH);
+    c.restore();
+    minX = Math.min(minX, rx); maxX = Math.max(maxX, rx + rw);
+    minY = Math.min(minY, ry); maxY = Math.max(maxY, ry + rh);
+  }
+  overlayShot(c, look, W, H, { blondWordmark, parentalAdvisory });
+  return {
+    canvas: cv, W, H, look: look.id, takenAt: new Date(),
+    parentalAdvisoryLoaded: look.id !== "afterhours" || !!parentalAdvisory,
+    focus: { x: (minX + maxX) / 2 / stageW, y: (minY + maxY) / 2 / stageH },
+  };
+}
+
+/* ============================ SOUND (Web Audio, no files) ============================ */
+let audioCtx = null, noiseBuf = null;
+function initAudio() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    if (!noiseBuf) {
+      noiseBuf = audioCtx.createBuffer(1, Math.floor(audioCtx.sampleRate * 0.3), audioCtx.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+  } catch (e) { console.warn("audio unavailable", e); audioCtx = null; }
+}
+function noiseClick(t0, dur, freq, q, gain) {
+  const src = audioCtx.createBufferSource(); src.buffer = noiseBuf;
+  const bp = audioCtx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = freq; bp.Q.value = q;
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(gain, t0 + 0.003); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  src.connect(bp); bp.connect(g); g.connect(audioCtx.destination);
+  src.start(t0); src.stop(t0 + dur + 0.02);
+}
+function thunk(t0, f0, f1, dur, gain) {
+  const o = audioCtx.createOscillator(); o.type = "triangle";
+  o.frequency.setValueAtTime(f0, t0); o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(gain, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g); g.connect(audioCtx.destination); o.start(t0); o.stop(t0 + dur + 0.02);
+}
+function playShutter() {            // mirror-up "ka" + shutter-close "chk"
+  if (!audioCtx || !noiseBuf) return;
+  const t = audioCtx.currentTime + 0.005;
+  thunk(t, 220, 70, 0.07, 0.5);        noiseClick(t, 0.04, 3200, 0.8, 0.9);
+  thunk(t + 0.09, 150, 55, 0.09, 0.4); noiseClick(t + 0.09, 0.07, 1700, 0.7, 0.8);
+}
+function playTick() {
+  if (!audioCtx || !noiseBuf) return;
+  noiseClick(audioCtx.currentTime + 0.003, 0.04, 2400, 1.2, 0.5);
+}
+
+/* ============================ HANDS -> LIVE RECTANGLE ============================ */
+/* Two index fingertips = opposite corners. TL/BR come from min/max so any diagonal works. */
+function pickPoints(hands) {
+  if (hands.length < 2) return null;
+  const a = hands[0][L_INDEX_TIP], b = hands[1][L_INDEX_TIP];
+  const x0 = clamp(Math.min(a.x, b.x), 0, stageW), x1 = clamp(Math.max(a.x, b.x), 0, stageW);
+  const y0 = clamp(Math.min(a.y, b.y), 0, stageH), y1 = clamp(Math.max(a.y, b.y), 0, stageH);
+  const minSide = stageH * MIN_SIDE_FRAC;
+  if (x1 - x0 < minSide || y1 - y0 < minSide) return null;          // ignore tiny accidental frames
+  return [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];   // TL, TR, BR, BL
+}
+function pinchRatio(h) {
+  const scale = Math.hypot(h[L_WRIST].x - h[L_MIDDLE_MCP].x, h[L_WRIST].y - h[L_MIDDLE_MCP].y) || 1;
+  return Math.hypot(h[L_THUMB_TIP].x - h[L_INDEX_TIP].x, h[L_THUMB_TIP].y - h[L_INDEX_TIP].y) / scale;
+}
+/* The live rectangle to show / drop right now (locked while a pinch is closing). */
+function activeQuad(now) {
+  if (closing && stable && now - lastTwo <= PINCH.lockGraceMs) return stable;
+  if (smooth && now - lastGood <= HOLD_MS) return smooth;
+  return null;
+}
+function defaultQuad() {            // only used by the [Space] test shot when nothing is framed
+  const h = stageH * 0.6, w = Math.min(h * 4 / 3, stageW * 0.9), x = (stageW - w) / 2, y = (stageH - h) / 2;
+  return [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }];
+}
+function overlapRatio(a, b) {       // intersection area / smaller area
+  const ix = Math.max(0, Math.min(a[2].x, b[2].x) - Math.max(a[0].x, b[0].x));
+  const iy = Math.max(0, Math.min(a[2].y, b[2].y) - Math.max(a[0].y, b[0].y));
+  const aa = (a[2].x - a[0].x) * (a[2].y - a[0].y), bb = (b[2].x - b[0].x) * (b[2].y - b[0].y);
+  return (ix * iy) / Math.max(1, Math.min(aa, bb));
+}
+
+function handleResult(rawHands, ts) {
+  lastHands = rawHands.map((h) => h.map((p) => ({ x: (1 - p.x) * stageW, y: p.y * stageH })));
+  ratios = lastHands.map(pinchRatio);
+  const two = lastHands.length >= 2;
+
+  // 1) live rectangle from the two index fingertips, smoothed per corner
+  const raw = pickPoints(lastHands);
+  if (raw) {
+    const prev = smooth && ts - lastGood < RESET_MS ? smooth : null;
+    if (!prev) resetFilters();
+    const t = ts / 1000;
+    smooth = raw.map((p, i) => ({ x: filters[i][0].filter(p.x, t), y: filters[i][1].filter(p.y, t) }));
+    lastGood = ts;
+  } else if (ts - lastGood > RESET_MS) resetFilters();
+
+  // 2) lock the live rectangle as soon as either hand starts closing, so pinching can't shrink/warp it
+  if (two) { lastTwo = ts; closing = Math.min(...ratios) < PINCH.arm; }
+  else if (ts - lastTwo > PINCH.lockGraceMs) closing = false;
+  if (!closing && raw && smooth) stable = smooth.map((p) => ({ x: p.x, y: p.y }));
+
+  // 3) dual pinch -> drop a rectangle
+  if (two) {
+    const maxR = Math.max(...ratios);
+    if (pinched) { if (maxR > PINCH.exit) pinched = false; }
+    else if (maxR < PINCH.enter) pinched = true;
+  } else pinched = false;
+  if (pinched) { if (pinchSince === null) pinchSince = ts; }
+  else { pinchSince = null; needRelease = false; }
+
+  if (state === "live" && !counting && rects.length < MAX_RECTS && pinched && !needRelease
+      && ts >= cooldownUntil && ts - pinchSince >= PINCH.holdMs) {
+    const q = activeQuad(ts);
+    if (q) dropRect(q, ts);
+  }
+}
+
+/* ============================ RECTANGLES + TAKE PHOTO ============================ */
+function updateActions() {
+  const can = state === "live" && !counting && rects.length > 0;
+  shootBtn.disabled = !can;
+  undoBtn.disabled = !can;
+}
+function dropRect(q, ts) {
+  needRelease = true; cooldownUntil = ts + PINCH.dropCooldownMs;
+  if (rects.some((r) => overlapRatio(r, q) > 0.8)) { toast("Try a different spot."); return; }
+  rects.push(q.map((p) => ({ x: p.x, y: p.y })));
+  playTick(); updateActions(); updateChip();
+  toast(rects.length >= MAX_RECTS ? "That's four. Ready to shoot?" : `Frame added · ${rects.length}/${MAX_RECTS}`);
+}
+function undoRect() {
+  if (state !== "live" || counting || !rects.length) return;
+  rects.pop(); updateActions(); updateChip();
+}
+function takePhoto() {
+  if (state !== "live" || counting) return;
+  const qs = (rects.length ? rects : [activeQuad(performance.now()) || defaultQuad()]).map((q) => q.map((p) => ({ x: p.x, y: p.y })));
+  if (COUNTDOWN_S <= 0) { captureShot(qs); return; }
+  counting = true; updateActions();
+  let n = COUNTDOWN_S;
+  countEl.textContent = n; countEl.style.display = "grid"; playTick();
+  const tick = () => {
+    n--;
+    if (n > 0) { countEl.textContent = n; playTick(); countTimer = setTimeout(tick, 1000); }
+    else { countEl.style.display = "none"; counting = false; captureShot(qs); }
+  };
+  countTimer = setTimeout(tick, 1000);
+}
+
+/* ============================ CAPTURE FLOW ============================ */
+async function captureShot(quads) {
+  if (state !== "live") return;
+  state = "freeze";
+  const idx = shots.length, look = LOOKS[idx];
+  let shot;
+  try {
+    shot = await renderShot(quads, look);
+  } catch (err) {
+    console.error("Photo capture failed:", err);
+    state = "live";
+    updateActions(); updateChip();
+    toast("Couldn't capture that. Your frames are still there.", 3000);
+    return;
+  }
+  shots.push(shot);
+  rects = [];                                              // next photo starts with a clean slate
+  updateActions(); updateChip();
+
+  flashEl.animate([{ opacity: 0.95 }, { opacity: 0 }], { duration: 380, easing: "ease-out" });
+  playShutter();
+  freezeEl.width = shot.W; freezeEl.height = shot.H;
+  freezeEl.getContext("2d").drawImage(shot.canvas, 0, 0);
+  freezeEl.style.display = "block";
+  updateTray();
+  toast(`Shot ${idx + 1} · ${look.name}`);
+  if (look.id === "afterhours" && !shot.parentalAdvisoryLoaded) {
+    toast("Parental Advisory label didn't load. Check your connection.", 5000);
+  }
+
+  setTimeout(() => {
+    freezeEl.style.display = "none";
+    if (shots.length >= TOTAL) showResult();
+    else {
+      state = "live"; needRelease = true; cooldownUntil = performance.now() + 600;
+      applyLook(shots.length); updateTray(); updateActions();
+      toast(`Next up · ${LOOKS[shots.length].name}`);
+    }
+  }, PINCH.freezeMs);
+}
+function resetSession() {
+  clearTimeout(countTimer); counting = false; countEl.style.display = "none";
+  shots = []; rects = []; state = "live";
+  resultEl.classList.remove("on");
+  freezeEl.style.display = "none";
+  resetFilters(); stable = null; closing = false;
+  needRelease = true; cooldownUntil = performance.now() + 600;
+  applyLook(0); updateTray(); updateActions();
+  toast(`Starting over · ${LOOKS[0].name}`);
+}
+
+/* ============================ TRAY (mini filmstrip) ============================ */
+function drawCover(c, img, x, y, w, h, focus) {
+  const fx = focus ? focus.x : 0.5, fy = focus ? focus.y : 0.5;
+  const ir = img.width / img.height, r = w / h;
+  let sw, sh, sx, sy;
+  if (ir > r) { sh = img.height; sw = sh * r; sx = clamp(fx * img.width - sw / 2, 0, img.width - sw); sy = 0; }
+  else { sw = img.width; sh = sw / r; sx = 0; sy = clamp(fy * img.height - sh / 2, 0, img.height - sh); }
+  c.drawImage(img, sx, sy, sw, sh, x, y, w, h);
+}
+const slotEls = [];
+function buildTray() {
+  for (let i = 0; i < TOTAL; i++) {
+    const s = document.createElement("div"); s.className = "slot"; s.title = LOOKS[i].name;
+    const cv = document.createElement("canvas"); cv.width = 168; cv.height = 95;
+    const n = document.createElement("span"); n.textContent = i + 1;
+    s.append(cv, n); tray.appendChild(s); slotEls.push({ s, cv });
+  }
+}
+function updateTray() {
+  slotEls.forEach(({ s, cv }, i) => {
+    const done = i < shots.length;
+    s.classList.toggle("done", done);
+    s.classList.toggle("cur", i === shots.length && state !== "result");
+    const c = cv.getContext("2d"); c.clearRect(0, 0, cv.width, cv.height);
+    if (done) drawCover(c, shots[i].canvas, 0, 0, cv.width, cv.height, shots[i].focus);
+  });
+}
+
+/* ============================ RESULT SCREEN + 1x4 STRIP ============================ */
+/* Reads the STRIP THEME custom properties from the CSS block at the top of this file. */
+function readStripTheme() {
+  const cs = getComputedStyle(document.documentElement);
+  const num = (n, d) => { const v = parseFloat(cs.getPropertyValue(n)); return Number.isFinite(v) ? v : d; };
+  const str = (n, d) => cs.getPropertyValue(n).trim() || d;
+  return {
+    bg: str("--strip-bg", "#121214"),
+    ink: str("--strip-ink", "#e9e5dc"),
+    width: num("--strip-width", 600),
+    padding: num("--strip-padding", 36),
+    gap: num("--strip-gap", 24),
+    radius: num("--strip-radius", 4),
+    footerH: num("--strip-footer-h", 110),
+    aspect: num("--strip-photo-aspect", 16 / 9),
+    fontFamily: str("--strip-font-family", "monospace"),
+    dateSize: num("--strip-date-size", 24),
+    dateWeight: str("--strip-date-weight", "500"),
+    dateTracking: num("--strip-date-tracking", 5),
+    exportScale: num("--strip-export-scale", 3),
+  };
+}
+const dateStamp = (d = new Date()) => `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${d.getFullYear()}`;   // DD/MM/YYYY
+
+function roundRectPath(c, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  c.beginPath();
+  c.moveTo(x + r, y); c.lineTo(x + w - r, y); c.arcTo(x + w, y, x + w, y + r, r);
+  c.lineTo(x + w, y + h - r); c.arcTo(x + w, y + h, x + w - r, y + h, r);
+  c.lineTo(x + r, y + h); c.arcTo(x, y + h, x, y + h - r, r);
+  c.lineTo(x, y + r); c.arcTo(x, y, x + r, y, r); c.closePath();
+}
+
+/* Final high-resolution composite. Layout (design px, then scaled by exportScale):
+     top padding | photo | gap | photo | gap | photo | gap | photo | footer
+     total height = padding + 4*photoH + 3*gap + footerH
+   Everything stylistic comes from readStripTheme() - edit the CSS variables, not this function. */
+function renderStripCanvas(dateStr) {
+  const T = readStripTheme();
+  const photoW = T.width - 2 * T.padding, photoH = photoW / T.aspect;
+  const H = T.padding + TOTAL * photoH + (TOTAL - 1) * T.gap + T.footerH;
+  const cv = document.createElement("canvas");
+  cv.width = Math.round(T.width * T.exportScale); cv.height = Math.round(H * T.exportScale);
+  const c = cv.getContext("2d");
+  c.scale(T.exportScale, T.exportScale);
+  c.imageSmoothingQuality = "high";
+
+  // background
+  c.fillStyle = T.bg; c.fillRect(0, 0, T.width, H);
+
+  // photos
+  shots.forEach((s, i) => {
+    const x = T.padding, y = T.padding + i * (photoH + T.gap);
+    c.save(); roundRectPath(c, x, y, photoW, photoH, T.radius); c.clip();
+    drawCover(c, s.canvas, x, y, photoW, photoH, s.focus);
+    c.restore();
+  });
+
+  // footer: date stamp, centred in the footer band
+  const fy = T.padding + TOTAL * photoH + (TOTAL - 1) * T.gap;
+  c.fillStyle = T.ink;
+  c.font = `${T.dateWeight} ${T.dateSize}px ${T.fontFamily}`;
+  c.textAlign = "center"; c.textBaseline = "middle";
+  if ("letterSpacing" in c) c.letterSpacing = `${T.dateTracking}px`;
+  c.fillText(dateStr, T.width / 2 + T.dateTracking / 2, fy + T.footerH / 2 + 1);
+  return cv;
+}
+
+function buildStripDom(dateStr) {
+  const T = readStripTheme();
+  stripEl.textContent = "";
+  const photos = document.createElement("div"); photos.className = "photos";
+  shots.forEach((s) => {
+    const p = document.createElement("div"); p.className = "photo";
+    const cv = document.createElement("canvas");
+    const pw = T.width - 2 * T.padding;
+    cv.width = Math.round(pw * 2); cv.height = Math.round((pw / T.aspect) * 2);
+    drawCover(cv.getContext("2d"), s.canvas, 0, 0, cv.width, cv.height, s.focus);
+    p.appendChild(cv); photos.appendChild(p);
+  });
+  const foot = document.createElement("div"); foot.className = "footer"; foot.textContent = dateStr;
+  stripEl.append(photos, foot);
+}
+function fitStrip() {
+  const sw = stripEl.offsetWidth, sh = stripEl.offsetHeight;
+  if (!sw || !sh) return;
+  const narrow = innerWidth < 760;
+  const availW = narrow ? innerWidth - 32 : innerWidth - 380;
+  const availH = narrow ? innerHeight - 220 : innerHeight - 48;
+  const k = Math.max(0.1, Math.min(availW / sw, availH / sh, 1));
+  stripEl.style.transform = `scale(${k})`;
+  stripFit.style.width = sw * k + "px"; stripFit.style.height = sh * k + "px";
+}
+function showResult() {
+  state = "result";
+  ctx.clearRect(0, 0, stageW, stageH);
+  wins.forEach((w) => (w.el.style.display = "none"));
+  resMsg.textContent = "";
+  buildStripDom(dateStamp());
+  fitStrip();
+  updateTray(); updateActions();
+  resultEl.classList.add("on");
+}
+function downloadStrip() {
+  const cv = renderStripCanvas(dateStamp());
+  const d = new Date();
+  const name = `photobooth-strip-${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}.png`;
+  cv.toBlob((blob) => {
+    if (!blob) { resMsg.style.color = "#ffd37a"; resMsg.textContent = "Couldn't make the download."; return; }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    resMsg.style.color = "#8fd19e"; resMsg.textContent = "Strip downloaded.";
+  }, "image/png");
+}
+
+/* ============================ HUD DRAWING ============================ */
+function bracket(x, y, dx, dy, len) {
+  ctx.beginPath(); ctx.moveTo(x, y + dy * len); ctx.lineTo(x, y); ctx.lineTo(x + dx * len, y); ctx.stroke();
+}
+function brackets(q, color) {
+  const x0 = q[0].x, y0 = q[0].y, x1 = q[2].x, y1 = q[2].y, w = x1 - x0, h = y1 - y0;
+  const off = 6, len = clamp(Math.min(w, h) * 0.16, 16, 44);
+  ctx.save();
+  ctx.lineWidth = 3; ctx.lineCap = "square"; ctx.lineJoin = "miter";
+  ctx.strokeStyle = color; ctx.shadowColor = "rgba(0,0,0,.55)"; ctx.shadowBlur = 4;
+  bracket(x0 - off, y0 - off, 1, 1, len); bracket(x1 + off, y0 - off, -1, 1, len);
+  bracket(x1 + off, y1 + off, -1, -1, len); bracket(x0 - off, y1 + off, 1, -1, len);
+  ctx.restore();
+  return { x0, y0, x1, y1, w, h, off };
+}
+function tag(text, x, y, align = "left", fg = "#fff") {
+  ctx.save();
+  ctx.font = "600 11px ui-monospace, Menlo, Consolas, monospace";
+  if ("letterSpacing" in ctx) ctx.letterSpacing = "1.2px";
+  const tw = ctx.measureText(text).width, padX = 7, h = 18, bx = align === "right" ? x - tw - 2 * padX : x;
+  ctx.fillStyle = "rgba(0,0,0,.62)"; ctx.fillRect(bx, y, tw + 2 * padX, h);
+  ctx.fillStyle = fg; ctx.textBaseline = "middle"; ctx.fillText(text, bx + padX, y + h / 2 + 0.5);
+  ctx.restore();
+}
+function drawHud(now, liveQ) {
+  ctx.clearRect(0, 0, stageW, stageH);
+  if (!hudOn || state !== "live") return;
+  const accent = LOOKS[clamp(shots.length, 0, TOTAL - 1)].accent;
+  const sx = cam.videoWidth / stageW, sy = cam.videoHeight / stageH;
+
+  rects.forEach((q, i) => {                              // dropped rectangles
+    const b = brackets(q, accent);
+    const top = b.y0 - b.off - 22 >= 4 ? b.y0 - b.off - 22 : b.y0 + b.off + 4;
+    tag(`RECT ${i + 1}`, b.x0 - b.off, top, "left", accent);
+  });
+  if (liveQ) {                                           // the one following your fingers
+    const b = brackets(liveQ, closing ? accent : "#ffffff");
+    const bot = b.y1 + b.off + 4 + 18 <= stageH - 4 ? b.y1 + b.off + 4 : b.y1 - b.off - 22;
+    tag(`${Math.round(b.w * sx)} x ${Math.round(b.h * sy)}`, b.x1 + b.off, bot, "right");
+  }
+
+  // fingertip markers: index (rectangle corner) + thumb (pinch partner)
+  ctx.save();
+  lastHands.forEach((hand, hi) => {
+    const ix = hand[L_INDEX_TIP], th = hand[L_THUMB_TIP], r = ratios[hi] ?? 9;
+    const pin = r < PINCH.enter, near = r < PINCH.arm;
+    if (near) { ctx.strokeStyle = accent; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(th.x, th.y); ctx.lineTo(ix.x, ix.y); ctx.stroke(); }
+    ctx.shadowColor = "rgba(0,0,0,.6)"; ctx.shadowBlur = 3;
+    ctx.lineWidth = 2; ctx.strokeStyle = near ? accent : "#fff";
+    ctx.beginPath(); ctx.arc(ix.x, ix.y, 9, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = pin ? accent : "#fff"; ctx.beginPath(); ctx.arc(ix.x, ix.y, pin ? 6 : 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(255,255,255,.9)";
+    ctx.beginPath(); ctx.arc(th.x, th.y, 5, 0, Math.PI * 2); ctx.stroke();
+  });
+  ctx.restore();
+
+  ctx.save();
+  ctx.fillStyle = "rgba(255,255,255,.75)"; ctx.font = "11px ui-monospace, Menlo, Consolas, monospace";
+  const pr = ratios.length ? "  |  pinch " + ratios.map((r) => r.toFixed(2)).join(" / ") : "";
+  ctx.fillText(`${fps} fps  |  ${lastHands.length} hand${lastHands.length === 1 ? "" : "s"}${pr}`, 12, stageH - 14);
+  ctx.restore();
+}
+
+/* ============================ DRAW + MAIN LOOP ============================ */
+function layoutWin(w, q) {
+  const x = q[0].x, y = q[0].y, rw = q[1].x - x, rh = q[3].y - y;
+  if (rw < 1 || rh < 1) return false;
+  w.el.style.width = rw + "px"; w.el.style.height = rh + "px";
+  const m = quadToMatrix3d(rw, rh, q);
+  if (m) w.el.style.transform = m;
+  w.el.style.setProperty("--u", Math.min(rw, rh) + "px");
+  w.vid.style.left = -x + "px"; w.vid.style.top = -y + "px";   // show exactly the camera pixels under the rectangle
+  return true;
+}
+function draw(now) {
+  let liveQ = null;
+  const list = [];
+  if (state === "live") {
+    rects.forEach((q) => list.push(q));
+    if (!counting && rects.length < MAX_RECTS) { liveQ = activeQuad(now); if (liveQ) list.push(liveQ); }
+  }
+  wins.forEach((w, i) => {
+    const q = list[i];
+    if (q && layoutWin(w, q)) w.el.style.display = "block";
+    else w.el.style.display = "none";
+  });
+  drawHud(now, liveQ);
+}
+function frame() {
+  requestAnimationFrame(frame);
+  if (state === "result") return;                      // idle while the strip is on screen
+  const now = performance.now();
+  if (cam.readyState >= 2 && cam.currentTime !== lastVideoTime) {
+    lastVideoTime = cam.currentTime;
+    const ts = Math.max(lastTs + 1, now);
+    lastTs = ts;
+    let res = null;
+    try { res = landmarker.detectForVideo(cam, ts); } catch (e) { console.warn("detect failed", e); }
+    handleResult(res && res.landmarks ? res.landmarks : [], ts);
+    frames++;
+    if (now - fpsT >= 1000) { fps = Math.round((frames * 1000) / (now - fpsT)); frames = 0; fpsT = now; }
+  }
+  draw(now);
+}
+
+/* ============================ SETUP ============================ */
+function layout() {
+  const ar = cam.videoWidth && cam.videoHeight ? cam.videoWidth / cam.videoHeight : 16 / 9;
+  let w = innerWidth, h = innerWidth / ar;
+  if (h > innerHeight) { h = innerHeight; w = h * ar; }
+  stageW = w; stageH = h; dpr = window.devicePixelRatio || 1;
+  stage.style.width = w + "px"; stage.style.height = h + "px";
+  hud.width = Math.round(w * dpr); hud.height = Math.round(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  wins.forEach((win) => { win.vid.style.width = w + "px"; win.vid.style.height = h + "px"; });
+  resetFilters(); stable = null;
+}
+function toast(msg, ms = 1800) {
+  toastEl.textContent = msg; toastEl.style.opacity = "1";
+  clearTimeout(toast.t); toast.t = setTimeout(() => (toastEl.style.opacity = "0"), ms);
+}
+function setStatus(msg) { statusEl.textContent = msg; }
+
+async function fetchModel() {
+  const errors = [];
+  for (const url of MODEL_URLS) {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const buf = new Uint8Array(await r.arrayBuffer());
+      if (buf.length < 1_000_000) throw new Error("file too small (not the model)");
+      return buf;
+    } catch (e) { errors.push(`${url} -> ${e.message}`); }
+  }
+  throw new Error("Could not download hand_landmarker.task:\n" + errors.join("\n"));
+}
+
+async function createLandmarker(mp, modelBuf) {
+  const fileset = await mp.FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+  let lastErr;
+  for (const delegate of ["GPU", "CPU"]) {
+    try {
+      return await mp.HandLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetBuffer: modelBuf, delegate },
+        runningMode: "VIDEO",
+        numHands: 2,
+        // A little more forgiving near the left/right edges of the camera frame.
+        minHandDetectionConfidence: 0.35,
+        minHandPresenceConfidence: 0.35,
+        minTrackingConfidence: 0.35,
+      });
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr;
+}
+
+async function fetchOptionalSelfieModel() {
+  const errors = [];
+  for (const url of SELFIE_MODEL_URLS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const r = await fetch(url, { signal: controller.signal, cache: "force-cache" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const buf = new Uint8Array(await r.arrayBuffer());
+      if (buf.length < 100000) throw new Error("file too small to be the selfie model");
+      return buf;
+    } catch (e) {
+      errors.push(`${url} -> ${e.message || e}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  console.warn("Optional selfie model unavailable:", errors.join(" | "));
+  return null;
+}
+
+async function createSelfieSegmenter(mp) {
+  const modelBuf = await fetchOptionalSelfieModel();
+  if (!modelBuf) return null;
+  const fileset = await mp.FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+  let lastErr;
+  for (const delegate of ["GPU", "CPU"]) {
+    try {
+      return await mp.ImageSegmenter.createFromOptions(fileset, {
+        baseOptions: { modelAssetBuffer: modelBuf, delegate },
+        runningMode: "IMAGE",
+        outputCategoryMask: true,
+        outputConfidenceMasks: true,
+      });
+    } catch (e) { lastErr = e; }
+  }
+  console.warn("Could not initialize optional selfie segmenter:", lastErr);
+  return null;
+}
+
+async function start() {
+  startBtn.disabled = true;
+  initAudio();                                          // must happen inside the click for autoplay rules
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+      throw new Error("Camera API not available. Open this page at http://localhost:8000 (not by double-clicking the file).");
+
+    setStatus("Getting things ready...");
+    const mp = await import(`${CDN}/vision_bundle.mjs`);
+
+    setStatus("Loading hand tracker...");
+    const modelBuf = await fetchModel();
+
+    setStatus("Almost there...");
+    landmarker = await createLandmarker(mp, modelBuf);
+
+    setStatus("Loading the IGOR look...");
+    selfieSegmenter = await createSelfieSegmenter(mp); // optional; IGOR duotone fallback works without it
+
+    setStatus("Allow camera access when your browser asks.");
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }, audio: false,
+    });
+    cam.srcObject = stream;
+    await cam.play();
+    if (!cam.videoWidth) await new Promise((r) => cam.addEventListener("loadeddata", r, { once: true }));
+
+    if (!wins.length) for (let i = 0; i < MAX_RECTS; i++) wins.push(makeWindow());
+    wins.forEach((w) => { w.vid.srcObject = stream; w.vid.play().catch(() => {}); });
+
+    layout();
+    intro.style.display = "none";
+    stage.style.display = "block";
+    layout();
+    applyLook(0); updateTray(); updateActions();
+    if (!selfieSegmenter) toast("IGOR cutout unavailable · using the pink and black look.", 4500);
+    if (!CANVAS_FILTER_OK) toast("Some saved effects may look different in this browser.", 4500);
+    requestAnimationFrame(frame);
+  } catch (err) {
+    console.error(err);
+    let msg = err && err.message ? err.message : String(err);
+    if (err && err.name === "NotAllowedError") msg = "Camera access was blocked. Allow it in your browser, then try again.";
+    if (err && err.name === "NotFoundError") msg = "Couldn't find a camera.";
+    if (err && err.name === "NotReadableError") msg = "Your camera is in use by another app. Close it and try again.";
+    setStatus(msg);
+    startBtn.disabled = false;
+  }
+}
+
+/* ---- boot ---- */
+$("looksList").innerHTML = LOOKS.map((l) => `<li><i style="background:${l.accent}"></i>${l.name}</li>`).join("");
+buildTray();
+startBtn.addEventListener("click", start);
+shootBtn.addEventListener("click", takePhoto);
+undoBtn.addEventListener("click", undoRect);
+$("dl").addEventListener("click", downloadStrip);
+$("retake").addEventListener("click", resetSession);
+addEventListener("resize", () => {
+  if (stage.style.display === "block") layout();
+  if (state === "result") fitStrip();
+});
+addEventListener("keydown", (e) => {
+  if (stage.style.display !== "block") return;
+  const k = e.key.toLowerCase();
+  if (e.code === "Space" && state === "live") { e.preventDefault(); if (!e.repeat) takePhoto(); }
+  else if (e.key === "Backspace") { e.preventDefault(); undoRect(); }
+  else if (k === "r" && state !== "freeze") resetSession();
+  else if (k === "h") { hudOn = !hudOn; toast("HUD " + (hudOn ? "on" : "off")); }
+  else if (k === "f") { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); }
+});
+</script>
+</body>
+</html>
